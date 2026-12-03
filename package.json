@@ -1,11 +1,12 @@
 {
   "name": "@rabby-wallet/warden-for-js",
-  "version": "4.0.2",
+  "version": "4.0.3",
   "description": "",
   "main": "dist/index.js",
   "scripts": {
     "build": "tsc",
     "check": "tsc --noEmit",
+    "prepublishOnly": "npm ci && npm run build",
     "test": "npm run build && node --test test/*.test.js"
   },
   "publishConfig": {
@@ -26,6 +27,7 @@
     "@types/babel__traverse": "^7.28.0",
     "@types/node": "^25.5.0",
     "@types/webpack": "^5.28.5",
+    "typescript": "^6.0.3",
     "webpack": "^5.105.4",
     "webpack-cli": "^7.0.0"
   }
