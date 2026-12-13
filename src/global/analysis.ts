@@ -8,6 +8,7 @@ const windowAlias = new Set(windowAliases);
 
 export function analyzeGlobalAccess(
     ast: t.File,
+    metroFactory?: t.FunctionExpression,
 ): Record<string, GlobalAccessMode> {
     const globals: Record<string, GlobalAccessMode> = Object.create(null);
     const add = (name: string, perm: GlobalAccessMode) => {
@@ -20,7 +21,16 @@ export function analyzeGlobalAccess(
         }
     };
     const globalAlias = ["globalThis", "self", "window"];
-    const skipName = new Set([
+    // Metro passes the host global as the factory's first argument. Its
+    // minified name is arbitrary, and nested scopes can shadow it.
+    const metroGlobal = metroFactory?.params[0];
+    const isMetroGlobal = (path: NodePath, name: string) =>
+        t.isIdentifier(metroGlobal, { name }) &&
+        path.scope.getBinding(name)?.identifier === metroGlobal;
+    if (metroFactory) {
+        globalAlias.push("global");
+    }
+    const skipName = new Set(metroFactory ? ["arguments"] : [
         "__webpack_require__",
         "module",
         "exports",
@@ -157,13 +167,14 @@ export function analyzeGlobalAccess(
 
     function isGlobalObjectPath(path: NodePath<t.Node>) {
         if (path.isIdentifier()) {
+            if (isMetroGlobal(path, path.node.name)) return true;
             return (
                 (globalAlias.includes(path.node.name) ||
                     windowAlias.has(path.node.name)) &&
                 !path.scope.hasBinding(path.node.name, { noGlobals: true })
             );
         }
-        if (!path.isMemberExpression()) {
+        if (metroFactory || !path.isMemberExpression()) {
             return false;
         }
         return (
@@ -214,11 +225,14 @@ export function analyzeGlobalAccess(
                 return;
             }
 
-            if (globalAlias.includes(expr[0]!) || windowAlias.has(expr[0]!)) {
+            if (isMetroGlobal(path, expr[0]!)) {
+                expr[0] = "global";
+            } else if (globalAlias.includes(expr[0]!) || windowAlias.has(expr[0]!)) {
                 if (path.scope.hasBinding(expr[0]!, { noGlobals: true })) {
                     return;
                 }
             } else if (
+                !metroFactory &&
                 expr.length > 2 &&
                 expr[0] === "__webpack_require__" &&
                 expr[1] === "g"
@@ -244,7 +258,7 @@ export function analyzeGlobalAccess(
                 if (globalAlias.includes(name)) {
                     continue;
                 }
-                if (!skipName.has(name) && !ecmaGlobals.has(name)) {
+                if (!skipName.has(name) && (metroFactory || !ecmaGlobals.has(name))) {
                     add(
                         name,
                         isWrite && index === expr.length - 1 ? "rw" : "r",

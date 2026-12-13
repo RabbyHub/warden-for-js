@@ -6,12 +6,14 @@ import type { RuntimeGlobalAccessMode } from "./types";
 export const mkCompartmentFactory = (
     ecmaGlobals: readonly string[],
     hostFunctions: readonly string[],
+    metro = false,
 ) => {
     const objectCreate = Object.create;
     const objectFreeze = Object.freeze;
     objectFreeze(ecmaGlobals);
     objectFreeze(hostFunctions);
     const objectKeys = Object.keys;
+    const objectIs = Object.is;
     const hasOwnProperty = Object.prototype.hasOwnProperty;
     const arrayIncludes = Array.prototype.includes;
     const functionBind = Function.prototype.bind;
@@ -57,7 +59,8 @@ export const mkCompartmentFactory = (
         const deniedForOwner = owner ? ` in package "${owner}"` : "";
 
         const isGlobalAlias = (prop: PropertyKey) =>
-            prop === "globalThis" || prop === "self" || prop === "window";
+            prop === "globalThis" || prop === "self" || prop === "window" ||
+            (metro && prop === "global");
         const isReadAllowed = (prop: PropertyKey) => {
             const rule = getRule(prop);
             return rule !== "deny" && (
@@ -197,27 +200,29 @@ export const mkCompartmentFactory = (
             );
         };
 
+        // Hermes installs non-configurable native properties. A Proxy over
+        // the host itself cannot omit them from ownKeys, which breaks even
+        // a plain for-in loop. Metro uses a private target and only mirrors
+        // approved fixed descriptors when required by Proxy invariants.
+        const proxyTarget = metro ? objectCreate(null) as typeof og : og;
         const handler: ProxyHandler<typeof og> = {
-            get(target, prop) {
+            get(_, prop) {
                 if (isReadAllowed(prop)) {
-                    return readGlobal(target, prop);
+                    return readGlobal(og, prop);
                 }
                 if (canDiscover(prop)) {
                     recordDevAccess(prop, "r");
-                    return readGlobal(target, prop);
+                    return readGlobal(og, prop);
                 }
                 warnDenied("Access to", prop);
                 return undefined;
             },
 
             getOwnPropertyDescriptor(target, prop) {
-                const descriptor = reflectGetOwnPropertyDescriptor(
-                    target,
-                    prop,
-                );
                 const allowed = isReadAllowed(prop);
                 if (!allowed && !canDiscover(prop)) {
                     warnDenied("Descriptor access to", prop);
+                    const descriptor = reflectGetOwnPropertyDescriptor(target, prop);
                     if (
                         descriptor != null &&
                         (descriptor.configurable === false ||
@@ -231,6 +236,7 @@ export const mkCompartmentFactory = (
                     recordDevAccess(prop, "r");
                 }
 
+                const descriptor = reflectGetOwnPropertyDescriptor(og, prop);
                 if (descriptor == null) {
                     return isGlobalAlias(prop) && reflectIsExtensible(target)
                         ? {
@@ -242,8 +248,11 @@ export const mkCompartmentFactory = (
                         : undefined;
                 }
 
-                const value = readGlobal(target, prop);
-                if (descriptor.configurable !== false) {
+                const value = readGlobal(og, prop);
+                if (descriptor.configurable !== false ||
+                    (metro && (isGlobalAlias(prop) || !("value" in descriptor) ||
+                        !objectIs(descriptor.value, value)) &&
+                        !reflectGetOwnPropertyDescriptor(target, prop))) {
                     return {
                         configurable: true,
                         enumerable: descriptor.enumerable === true,
@@ -257,7 +266,7 @@ export const mkCompartmentFactory = (
 
                 if (
                     isGlobalAlias(prop) ||
-                    ("value" in descriptor && descriptor.value !== value) ||
+                    ("value" in descriptor && !objectIs(descriptor.value, value)) ||
                     ("set" in descriptor &&
                         descriptor.set != null &&
                         !dev &&
@@ -266,16 +275,19 @@ export const mkCompartmentFactory = (
                 ) {
                     throwInvariantDenied("Safe descriptor access to", prop);
                 }
+                if (metro && !reflectDefineProperty(target, prop, descriptor)) {
+                    throwInvariantDenied("Safe descriptor access to", prop);
+                }
                 return descriptor;
             },
 
             has(target, prop) {
                 if (isReadAllowed(prop)) {
-                    return isGlobalAlias(prop) || reflectHas(target, prop);
+                    return isGlobalAlias(prop) || reflectHas(og, prop);
                 }
                 if (canDiscover(prop)) {
                     recordDevAccess(prop, "r");
-                    return reflectHas(target, prop);
+                    return reflectHas(og, prop);
                 }
 
                 warnDenied("Existence check for", prop);
@@ -294,7 +306,7 @@ export const mkCompartmentFactory = (
             },
 
             ownKeys(target) {
-                const keys = reflectOwnKeys(target);
+                const keys = reflectOwnKeys(og);
                 const extensible = reflectIsExtensible(target);
                 const visibleKeys: (string | symbol)[] = [];
                 const appendVisibleKey = (key: string | symbol) => {
@@ -331,7 +343,7 @@ export const mkCompartmentFactory = (
                 // their descriptors are inspected. A fresh, bounded pass
                 // includes those keys without repeatedly triggering host
                 // lazy initialization.
-                for (const latestKey of reflectOwnKeys(target)) {
+                for (const latestKey of reflectOwnKeys(og)) {
                     let alreadySeen = false;
                     for (const existingKey of keys) {
                         if (existingKey === latestKey) {
@@ -354,24 +366,24 @@ export const mkCompartmentFactory = (
                 return throwInvariantDenied("Prototype access to");
             },
 
-            set(target, prop, value) {
+            set(_, prop, value) {
                 if (getRule(prop) === "rw" || typeof prop === "symbol") {
-                    return reflectSet(target, prop, value, target);
+                    return reflectSet(og, prop, value, og);
                 } else if (canDiscover(prop)) {
                     recordDevAccess(prop, "rw");
-                    return reflectSet(target, prop, value, target);
+                    return reflectSet(og, prop, value, og);
                 } else {
                     warnDenied("Set to", prop);
                     return false;
                 }
             },
 
-            deleteProperty(target, prop) {
+            deleteProperty(_, prop) {
                 if (getRule(prop) === "rw" || typeof prop === "symbol") {
-                    return reflectDeleteProperty(target, prop);
+                    return reflectDeleteProperty(og, prop);
                 } else if (canDiscover(prop)) {
                     recordDevAccess(prop, "rw");
-                    return reflectDeleteProperty(target, prop);
+                    return reflectDeleteProperty(og, prop);
                 } else {
                     warnDenied("Delete of", prop);
                     return false;
@@ -379,15 +391,17 @@ export const mkCompartmentFactory = (
             },
 
             defineProperty(target, prop, descriptor) {
-                if (getRule(prop) === "rw" || typeof prop === "symbol") {
-                    return reflectDefineProperty(target, prop, descriptor);
-                } else if (canDiscover(prop)) {
+                if (getRule(prop) !== "rw" && typeof prop !== "symbol") {
+                    if (!canDiscover(prop)) {
+                        warnDenied("Define of", prop);
+                        return false;
+                    }
                     recordDevAccess(prop, "rw");
-                    return reflectDefineProperty(target, prop, descriptor);
-                } else {
-                    warnDenied("Define of", prop);
-                    return false;
                 }
+                if (!reflectDefineProperty(og, prop, descriptor)) return false;
+                if (!metro) return true;
+                const updated = reflectGetOwnPropertyDescriptor(og, prop)!;
+                return updated.configurable || reflectDefineProperty(target, prop, updated);
             },
 
             setPrototypeOf() {
@@ -406,7 +420,7 @@ export const mkCompartmentFactory = (
         };
 
         objectFreeze(handler);
-        const sandbox = new proxyCtor(og, handler);
+        const sandbox = new proxyCtor(proxyTarget, handler);
         return sandbox;
     };
 };

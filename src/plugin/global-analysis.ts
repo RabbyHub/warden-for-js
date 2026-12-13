@@ -10,15 +10,9 @@ import {
     pluginName,
     type GlobalPolicy,
 } from "./contracts";
+import { mergeGlobalAccess } from "./global-policy";
 
-/** Merges detected accesses into `target`; "rw" wins over "r". */
-export function mergeGlobalAccess(target: GlobalPolicy, source: GlobalPolicy) {
-    for (const [name, mode] of Object.entries(source)) {
-        if (mode === "rw" || target[name] == null) {
-            target[name] = mode;
-        }
-    }
-}
+export { mergeGlobalAccess };
 
 /**
  * Globals a module touches. The file on disk and the loader output are both

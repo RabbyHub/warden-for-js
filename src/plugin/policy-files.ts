@@ -8,8 +8,6 @@ import {
     type WardenPluginConfig,
 } from "./contracts";
 
-const checkFile = "SecSDK/check.json";
-
 /** Global name -> patterns of the package names allowed to use it. */
 export type GlobalAllowlist = Map<string, RegExp[]>;
 type OutputPolicy = Record<string, OutputPackagePolicy>;
@@ -19,6 +17,7 @@ export class PolicyFiles {
     constructor(
         private readonly rootDir: string,
         private readonly config: WardenPluginConfig,
+        private readonly checkFile = "SecSDK/check.json",
     ) {}
 
     readPolicyOver(): Record<string, PolicyOverride> {
@@ -36,7 +35,7 @@ export class PolicyFiles {
 
     /** Returns null when the project has no `check.json` (check disabled). */
     readGlobalAllowlist(): GlobalAllowlist | null {
-        const checkPath = this.resolve(checkFile);
+        const checkPath = this.resolve(this.checkFile);
         const quoted = JSON.stringify(checkPath);
         let value: unknown;
         try {
@@ -101,11 +100,11 @@ export class PolicyFiles {
                 const object = `global ${JSON.stringify(globalName)}`;
                 if (allowed == null) {
                     violations.push(
-                        `${subject} uses ${object}, which is not listed in "${checkFile}".`,
+                        `${subject} uses ${object}, which is not listed in "${this.checkFile}".`,
                     );
                 } else if (!allowed.some((pattern) => pattern.test(packageName))) {
                     violations.push(
-                        `${subject} is not allowed to use ${object} by "${checkFile}".`,
+                        `${subject} is not allowed to use ${object} by "${this.checkFile}".`,
                     );
                 }
             }

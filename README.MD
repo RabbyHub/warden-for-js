@@ -1,6 +1,6 @@
 # Warden for JS
 
-Warden 是一个面向 Webpack 5 的浏览器端安全加固插件。目前主要用于浏览器扩展构建，通过三层互补机制收敛第三方 npm 包可获得的能力。策略的最小单位是 **npm 包**；一方代码（`node_modules` 之外的模块）不受沙箱和 require 保护约束，也不会出现在策略文件中。
+Warden 支持 Webpack 5 和 [React Native（Metro）](#react-nativemetro)。Webpack 插件主要用于浏览器扩展构建，通过三层互补机制收敛第三方 npm 包可获得的能力。策略的最小单位是 **npm 包**；一方代码（`node_modules` 之外的模块）不受沙箱和 require 保护约束，也不会出现在策略文件中。
 
 | 机制 | 保护目标 | 默认状态 |
 | --- | --- | --- |
@@ -50,6 +50,68 @@ export type WardenPluginOptions = {
 | `forceCheck` | `!dev` | 构建检查发现未获批准的全局权限、三方包越界依赖或对 Webpack 运行时内部名的引用时是否终止构建；生产模式默认终止，显式关闭时逐条 `console.warn` |
 
 `freezePrototypes` 与 `protectWebpackRequire` 相互独立。关闭原型冻结不会关闭 require 保护，反之亦然。
+
+## React Native（Metro）
+
+RN 用单独的 `@rabby-wallet/warden-for-js/rn` 入口。包根仍然只导出 Webpack 插件。将 Warden 放在 Metro 配置的最后一层，保留 Sentry 等工具已经安装的 serializer。
+
+```js
+const { createWardenSerializer } = require("@rabby-wallet/warden-for-js/rn");
+
+module.exports = {
+    ...config,
+    serializer: {
+        ...config.serializer,
+        customSerializer: createWardenSerializer(config.serializer?.customSerializer, {
+            policyDir: "./Warden-RN",
+            policyOutputPath: "policy.{platform}.{entry}.json",
+            requireCheck: true,
+            skipSandboxForEmptyGlobals: true,
+        }),
+    },
+};
+```
+
+未传上游 serializer 时从应用的 `projectRoot` 解析 Metro 的普通 JS bundle serializer。已验证 Metro 0.83.1。Metro 自身的 `dev: true` 请求原样转发以支持热更新。验证加固效果需要打 `--dev false` 的独立包，包括 Worker。依赖其它包预加载运行时的 `modulesOnly` 分包不受支持。
+
+| RN 选项 | 默认值 | 作用 |
+| --- | --- | --- |
+| `rootDir` | `.` | 相对于 Metro 的 `projectRoot`，用于解析策略目录和一方模块路径 |
+| `policyDir` | `SecSDK` | 读取 `policy-over.json` 和 `check.json` 的目录 |
+| `policyOutputPath` | `policy.json` | 相对于策略目录，支持用 `{platform}` 和 `{entry}` 区分 Android、iOS、主包和 Worker |
+| `dev` | `false` | 在非开发包中启用动态权限收集，结果按包记入 `globalThis.__dbg_ru1n` |
+| `forceCheck` | `!dev` | 未通过全局白名单、依赖边界、Metro 内部名检查时终止构建。关闭后逐条警告 |
+| `requireCheck` | `false` | 设为 `true` 时，缺少 `check.json` 也会终止构建。存在时一律按 Webpack 同样的规则检查 |
+| `protectModuleImports` | `true` | 按包限制 Metro require、importDefault、importAll 和异步导入 |
+| `skipSandboxForEmptyGlobals` | `false` | 仅在 RN 发布构建中按模块跳过不需要全局权限的沙箱包裹。保留包级导入保护和 `check.json` 检查 |
+| `freezePrototypes` | `false` | 可选的原型保护。启用前需验证项目启动阶段的原生 polyfill 兼容性 |
+| `prototypeFreezeMode` | `compat` | 与 Webpack 相同，可选 `strict` |
+| `globalPrefix` | 空字符串 | 自定义 Metro 注册函数前缀，需与应用配置一致 |
+
+### RN 权限和运行时
+
+`policy-over.json` 按包配置 `enable`、`strict`、`global.allow` 和 `global.disallow`。从旧版 `warden.rn` 迁移时，先将文件级 `globals` 合并到对应包的 `global.allow`，嵌套包按下文的 `a > b` 规则命名。即使设置 `enable: false`，该包仍参与白名单检查和导入保护。
+
+```json
+{
+  "example": {
+    "global": { "allow": { "TextEncoder": "r" } },
+    "metroRequire": { "allow": ["./src/compat.js"] }
+  }
+}
+```
+
+例如上面的授权还要求 `check.json` 中的 `TextEncoder` 规则能匹配 `example`。手工授权不会绕过全局审批。Metro 图中的同包模块和直接依赖的整包可互相按授权方向加载。三方包引用一方代码时，除 `package.json` 外必须在调用方的 `metroRequire.allow` 中明确列出相对路径。此字段也可补充特定包名。目标必须存在于本次打包图中。主包与 Worker 共享策略时，未参与本次打包的调用方会跳过。
+
+Warden 在 Metro 自带的 pre-modules 之后安装注册钩子。它将工厂第一个参数和词法上的 `global`、`globalThis`、`window`、`self` 指向同一个包级 Proxy。包内共享的权限来自本次图中所有模块的访问并集，写权限优先。静态裸标识符依赖构建期检查。Metro 加载器、异步导入代理和 pre-modules 属于受信任的运行时。禁止的导入抛出 `WARDEN_METRO_REQUIRE_DENIED`。这套机制不提供独立 Realm，不限制原生模块导出的对象或动态代码生成。
+
+Hermes 会把部分原生全局属性设为不可配置。RN 沙箱用独立对象作为代理目标，使包可以枚举可见属性，无需为此授予读取原生内部属性的权限。
+
+序列化只替换副本中的三方工厂，按插入的位置平移 Metro 原始映射，保留函数元数据。一方模块和未改写的输出可共享。持久 Metro 服务用同一张图重复打包 Worker 时，每次都从原始工厂开始。
+
+开启 `skipSandboxForEmptyGlobals` 后，Warden 仍分析每个模块。只有未检测到受控全局访问、未引用工厂的全局参数、`arguments` 或全局别名的模块才可跳过包裹。该包配置了 `global` 覆盖规则或 Warden 正在收集动态权限（`dev: true`）时保留包裹。同包其他模块可以继续使用共享沙箱。无需关闭 `protectModuleImports`。
+
+符合条件且已有严格模式指令的工厂直接复用 Metro 原始输出和映射。若需要补上严格模式，Warden 只插入 `"use strict";` 并调整映射。参数形式不允许插入该指令时保留原包裹。
 
 ## 包的命名
 

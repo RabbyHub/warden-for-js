@@ -5,7 +5,7 @@ import type {
     PolicyTable,
     WebpackModuleId,
 } from "../policy-runtime";
-import { ECMAGlobals } from "../global/capabilities";
+import { applyGlobalOverride, mergeGlobalAccess } from "./global-policy";
 import {
     pluginName,
     type GlobalPolicy,
@@ -13,7 +13,6 @@ import {
     type PolicyOverride,
     type WardenPluginConfig,
 } from "./contracts";
-import { mergeGlobalAccess } from "./global-analysis";
 import { getInnerModules, ModuleOwners } from "./packages";
 
 // Every `__webpack_require__.<helper>` Warden knows how to guard. A helper
@@ -402,69 +401,8 @@ export class PackagePolicies {
     /** Applies `policy-over.json` on top of the detected policy. */
     private applyOverrides(labels: Map<string, Set<WebpackModuleId>>) {
         for (const [name, override] of Object.entries(this.policyOver)) {
-            if (/(^|[\\/])node_modules([\\/]|$)/.test(name)) {
-                throw new Error(
-                    `[${pluginName}] policy-over key ${JSON.stringify(name)} is a file path; policies are keyed by package name, e.g. "a" or "a > b" for a package nested in a's node_modules.`,
-                );
-            }
-            for (const flag of ["enable", "strict"] as const) {
-                if (
-                    override[flag] !== undefined &&
-                    typeof override[flag] !== "boolean"
-                ) {
-                    throw new Error(
-                        `[${pluginName}] "${flag}" for "${name}" must be a boolean.`,
-                    );
-                }
-            }
             const pkg = this.packages.get(name);
-            const disallow = override.global?.disallow;
-            if (disallow !== undefined) {
-                if (
-                    !Array.isArray(disallow) ||
-                    disallow.some((key) =>
-                        typeof key !== "string" || key.length === 0 || key.trim() !== key,
-                    )
-                ) {
-                    throw new Error(
-                        `[${pluginName}] global.disallow for ${JSON.stringify(name)} must be an array of non-empty global names.`,
-                    );
-                }
-                const denied = new Set(disallow);
-                if (denied.size > 0 && !this.isStrict(name)) {
-                    throw new Error(
-                        `[${pluginName}] global.disallow requires the strict global sandbox for ${JSON.stringify(name)}.`,
-                    );
-                }
-                for (const key of denied) {
-                    if (ECMAGlobals.includes(key) || key === "window" || key === "self") {
-                        throw new Error(
-                            `[${pluginName}] global.disallow cannot target intrinsic or sandbox alias ${JSON.stringify(key)}.`,
-                        );
-                    }
-                    if (pkg?.global[key] !== undefined) {
-                        throw new Error(
-                            `[${pluginName}] Package ${JSON.stringify(name)} statically accesses global ${JSON.stringify(key)}, which is explicitly denied by global.disallow.`,
-                        );
-                    }
-                }
-                if (pkg != null) {
-                    pkg.disallow = denied;
-                }
-            }
-            for (const [global, mode] of Object.entries(
-                override.global?.allow ?? {},
-            )) {
-                if (mode !== "r" && mode !== "rw") {
-                    throw new Error(
-                        `[${pluginName}] global.allow.${global} for "${name}" must be "r" or "rw".`,
-                    );
-                }
-                if (pkg != null && !pkg.disallow?.has(global)) {
-                    // A manual grant replaces the detected mode.
-                    pkg.global[global] = mode;
-                }
-            }
+            applyGlobalOverride(name, override, pkg, this.isStrict(name));
 
             const webpackRequire: unknown = override.webpackRequire;
             if (webpackRequire == null || !this.config.protectWebpackRequire) {
