@@ -1,12 +1,19 @@
 import { ECMAGlobals } from "../global/capabilities";
 import { mkCompartmentFactory } from "../global/sandbox";
-import {
-    decodePolicyTable,
-    type PolicyTable,
-    type RuntimePackagePolicy,
-    type RuntimePolicy,
-} from "../policy-runtime";
+import type { RuntimeGlobalAccessMode } from "../global/types";
 
+// Numeric Metro IDs are unique and checked by the serializer. Keep each ID in
+// exactly one list. A direct factory still receives the package's guarded loaders.
+export type MetroPackagePolicy = [
+    name: string,
+    globals: [string, RuntimeGlobalAccessMode][],
+    packages: number[],
+    firstParty: number[],
+    sandboxed: number[],
+    direct: number[],
+];
+
+type Owner = { index: number; sandbox: boolean };
 type Loader = (id: number) => unknown;
 type Factory = (...args: any[]) => any;
 
@@ -14,12 +21,13 @@ type Factory = (...args: any[]) => any;
 // The policy and sandbox cache stay private to the registration hook.
 function installMetroGuard(
     defineName: string,
-    policy: RuntimePolicy,
+    rows: MetroPackagePolicy[],
+    firstParty: number[],
     createSandbox: ReturnType<typeof mkCompartmentFactory>,
     dev: boolean,
     protectImports: boolean,
     asyncId: number | null,
-    unsandboxedIds: number[],
+    internal: string[],
 ) {
     "use strict";
     const host = globalThis as Record<string, any>;
@@ -29,23 +37,56 @@ function installMetroGuard(
     const create = Object.create;
     const apply = Reflect.apply;
     const error = Error;
-    // Factory shape is per module. Both caches and import grants remain
-    // package-wide, even when the first module loaded skips the sandbox.
-    const skipped = create(null);
-    for (const id of unsandboxedIds) skipped[id] = true;
+    // Rabby uses sparse 53-bit IDs. Map retains their type and precision
+    // without converting them to property names on every require().
+    const owners = new Map<number, Owner | null>();
+    const lookup = owners.get.bind(owners);
+    function register(ids: number[], owner: Owner | null) {
+        for (let i = 0; i < ids.length; i++) owners.set(ids[i]!, owner);
+    }
+    register(firstParty, null);
+    for (let index = 0; index < rows.length; index++) {
+        const row = rows[index]!;
+        register(row[4], { index, sandbox: true });
+        register(row[5], { index, sandbox: false });
+    }
+
+    // Only initialize rules and grants for packages that actually run.
     const sandboxes = create(null);
     const loaders = create(null);
+    function sandboxFor(index: number) {
+        const row = rows[index]!;
+        const rules = create(null);
+        const pairs = row[1];
+        for (let i = 0; i < pairs.length; i++) {
+            const pair = pairs[i]!;
+            rules[pair[0]] = pair[1];
+        }
+        if (protectImports) {
+            for (let i = 0; i < internal.length; i++) rules[internal[i]!] = "deny";
+        }
+        return createSandbox(rules, dev, row[0]);
+    }
 
-    function createLoader(pkg: RuntimePackagePolicy, args: any[]) {
+    function createLoader(index: number, require: Loader, importDefault: Loader, importAll: Loader) {
+        const row = rows[index]!;
+        const targets = row[2];
+        const extra = row[3];
+        const allowed = create(null);
+        allowed[index] = true;
+        for (let i = 0; i < targets.length; i++) allowed[targets[i]!] = true;
         const check = (id: number) => {
-            if (!policy.allows(pkg, id)) {
-                const denied = new error(`[Warden] Package "${pkg.name}" cannot import Metro module`) as
-                    Error & { code: string; callerPackage: string; requestedModuleId: number };
-                denied.code = "WARDEN_METRO_REQUIRE_DENIED";
-                denied.callerPackage = pkg.name;
-                denied.requestedModuleId = id;
-                throw denied;
+            const owner = lookup(id);
+            if (owner != null && allowed[owner.index] === true) return;
+            if (owner === null) {
+                for (let i = 0; i < extra.length; i++) if (extra[i] === id) return;
             }
+            const denied = new error(`[Warden] Package "${row[0]}" cannot import Metro module`) as
+                Error & { code: string; callerPackage: string; requestedModuleId: number };
+            denied.code = "WARDEN_METRO_REQUIRE_DENIED";
+            denied.callerPackage = row[0];
+            denied.requestedModuleId = id;
+            throw denied;
         };
         // import() goes through Metro's shared asyncRequire module. Authorize
         // its eventual target in the caller's package, including prefetch.
@@ -63,8 +104,14 @@ function installMetroGuard(
             }
             return broker = freeze(guarded);
         };
+        // Inline requires often repeat within a package. Its grants are fixed
+        // for this bundle. Remember only an approved ID, never Metro's exports.
+        let lastAllowed = NaN;
         const protect = (load: Loader, namespace = false) => (id: number) => {
-            check(id);
+            if (id !== lastAllowed) {
+                check(id);
+                lastAllowed = id;
+            }
             const result: any = load(id);
             if (id !== asyncId) return result;
             if (!namespace) return guardBroker(result);
@@ -75,46 +122,61 @@ function installMetroGuard(
                 unstable_importMaybeSync: guarded.unstable_importMaybeSync,
             });
         };
-        const load = protect(args[1]) as Loader & { importDefault: Loader; importAll: Loader };
-        load.importDefault = freeze(protect(args[2]));
-        load.importAll = freeze(protect(args[3], true));
+        const load = protect(require) as Loader & { importDefault: Loader; importAll: Loader };
+        load.importDefault = freeze(protect(importDefault));
+        load.importAll = freeze(protect(importAll, true));
         return freeze(load);
     }
 
-    host[defineName] = function (factory: Factory, id: number, ...rest: unknown[]) {
-        const pkg = policy.lookup(id);
-        if (pkg === undefined) throw new error("[Warden] Unknown Metro module");
-        if (pkg === null) return define(factory, id, ...rest);
-        const rules = skipped[id] ? null : pkg.rules;
-        if (skipped[id] && !protectImports) return define(factory, id, ...rest);
-        return define(function (...args: any[]) {
+    // Keep the normal Metro calls positional. Avoid allocating rest arrays
+    // and spreading them for every definition and every executed factory.
+    function wrap(factory: Factory, id: number, owner: Owner): Factory {
+        return function (g, r, i, a, module, exports, deps) {
+            const index = owner.index;
             if (protectImports && id !== asyncId) {
-                const load = loaders[pkg.index] ??= createLoader(pkg, args);
-                args[1] = load;
-                args[2] = load.importDefault;
-                args[3] = load.importAll;
+                r = loaders[index] ??= createLoader(index, r, i, a);
+                i = r.importDefault;
+                a = r.importAll;
             }
-            if (!rules) return apply(factory, undefined, args);
-            const g = sandboxes[pkg.index] ??= createSandbox(rules, dev, pkg.name);
-            args[0] = g;
-            return apply(factory(g, g, g, g), undefined, args);
-        }, id, ...rest);
+            let run = factory;
+            if (owner.sandbox) {
+                g = sandboxes[index] ??= sandboxFor(index);
+                run = factory(g, g, g, g);
+            }
+            if (arguments.length === 7) return run(g, r, i, a, module, exports, deps);
+            arguments[0] = g;
+            arguments[1] = r;
+            arguments[2] = i;
+            arguments[3] = a;
+            return apply(run, undefined, arguments);
+        };
+    }
+
+    host[defineName] = function (factory: Factory, id: number, deps: unknown) {
+        const owner = lookup(id);
+        if (owner === undefined) throw new error("[Warden] Unknown Metro module");
+        if (owner && (owner.sandbox || protectImports)) factory = wrap(factory, id, owner);
+        if (arguments.length === 3) return define(factory, id, deps);
+        arguments[0] = factory;
+        return apply(define, undefined, arguments);
     };
 }
 
 export function metroRuntime(
     define: string,
-    table: PolicyTable,
+    rows: MetroPackagePolicy[],
+    firstParty: number[],
     dev: boolean,
     protectImports: boolean,
     asyncId: number | null,
-    unsandboxedIds: number[],
+    internal: string[],
 ) {
+    // Arrays of primitives compile into Hermes bytecode literals. Global
+    // names are data (including "__proto__"), never object literal keys.
     return `/* warden-metro */
 ;(${installMetroGuard.toString()})(
-    ${JSON.stringify(define)},
-    (${decodePolicyTable.toString()})(JSON.parse(${JSON.stringify(JSON.stringify(table))})),
+    ${JSON.stringify(define)}, ${JSON.stringify(rows)}, ${JSON.stringify(firstParty)},
     (${mkCompartmentFactory.toString()})(${JSON.stringify(ECMAGlobals)}, [], true),
-    ${dev}, ${protectImports}, ${asyncId}, ${JSON.stringify(unsandboxedIds)}
+    ${dev}, ${protectImports}, ${asyncId}, ${JSON.stringify(internal)}
 );`;
 }

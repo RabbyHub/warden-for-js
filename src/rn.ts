@@ -6,10 +6,10 @@ import {
 import { getPackageName } from "./plugin/packages";
 import { applyGlobalOverride } from "./plugin/global-policy";
 import { PolicyFiles } from "./plugin/policy-files";
-import type { GlobalRules, PackagePolicyRow, PolicyTable } from "./policy-runtime";
+import type { GlobalRules } from "./policy-runtime";
 import { getPrototypeFreezeBootstrapSource, type PrototypeFreezeMode } from "./prototype-freeze";
 import { defaultSerializer, transformModule, virtualModule, type MetroSerializer } from "./rn/metro";
-import { metroRuntime } from "./rn/runtime";
+import { metroRuntime, type MetroPackagePolicy } from "./rn/runtime";
 
 export type { MetroSerializer } from "./rn/metro";
 
@@ -36,7 +36,8 @@ type Package = {
     global: GlobalPolicy;
     disallow?: Set<string>;
     targets: Set<string>;
-    modules: number[];
+    sandboxed: number[];
+    direct: number[];
 };
 
 function readOverrides(file: string): Map<string, Override> {
@@ -121,7 +122,6 @@ export function createWardenSerializer(
         // Never replace the cached factories or their maps in that graph.
         const dependencies = new Map(graph.dependencies);
         const skipEmpty = config.skipSandboxForEmptyGlobals === true && !settings.dev;
-        const unsandboxedIds: number[] = [];
         let asyncId: number | null = null;
         for (const [key, module] of graph.dependencies) {
             const id = options.createModuleId(module.path);
@@ -137,10 +137,9 @@ export function createWardenSerializer(
             }
             let pkg = packages.get(name);
             if (!pkg) {
-                pkg = { global: Object.create(null), targets: new Set(), modules: [] };
+                pkg = { global: Object.create(null), targets: new Set(), sandboxed: [], direct: [] };
                 packages.set(name, pkg);
             }
-            pkg.modules.push(id);
             const override = overrides.get(name);
             const sandbox = override?.enable !== false;
             const transformed = transformModule(module, define, pkg.global, {
@@ -150,7 +149,8 @@ export function createWardenSerializer(
                 skipEmpty: skipEmpty && !override?.global,
             });
             dependencies.set(key, transformed.module);
-            if (transformed.skipped) unsandboxedIds.push(id);
+            if (sandbox && !transformed.skipped) pkg.sandboxed.push(id);
+            else pkg.direct.push(id);
             if (!protect) continue;
             for (const { absolutePath } of module.dependencies.values()) {
                 if (absolutePath == null) continue;
@@ -174,7 +174,7 @@ export function createWardenSerializer(
         const indexes = new Map(names.map((name, index) => [name, index]));
         const policy: Record<string, OutputPackagePolicy> = Object.create(null);
         const violations: string[] = [];
-        const rows = names.map((name): PackagePolicyRow => {
+        const rows = names.map((name): MetroPackagePolicy => {
             const pkg = packages.get(name)!;
             const override = overrides.get(name);
             const enable = override?.enable !== false;
@@ -206,7 +206,6 @@ export function createWardenSerializer(
                         violations.push(`Package "${name}" references Metro internal "${key}".`);
                         delete pkg.global[key];
                     }
-                    rules[key] = "deny";
                 }
             }
             const keys = Object.keys(pkg.global).sort();
@@ -219,12 +218,16 @@ export function createWardenSerializer(
                 for (const key of pkg.disallow) rules[key] = "deny";
             }
             if (!enable || Object.keys(row).length > 1) policy[name] = row;
-            return [name, enable ? rules : null, [], packageIds, extraIds, pkg.modules];
+            return [
+                name, pkg.sandboxed.length ? Object.entries(rules) : [],
+                packageIds, extraIds, pkg.sandboxed, pkg.direct,
+            ];
         });
         files.report("Metro dependency check failed", violations);
         files.checkGlobals(policy, allowlist);
-        const table: PolicyTable = [rows, [...firstParty.values()]];
-        const runtime = metroRuntime(define, table, settings.dev, protect, asyncId, unsandboxedIds);
+        const runtime = metroRuntime(
+            define, rows, [...firstParty.values()], settings.dev, protect, asyncId, internal,
+        );
         const freeze = settings.freezePrototypes
             ? getPrototypeFreezeBootstrapSource(settings.prototypeFreezeMode) : "";
         const guard = virtualModule(path.join(dir, "runtime.virtual.js"), runtime + freeze);

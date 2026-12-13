@@ -34,9 +34,10 @@ function project(t) {
     const options = { projectRoot: root, dev: false, createModuleId: key => ids.get(key) };
     const serialize = (entry, pre, transformed) => {
         const mods = [...transformed.dependencies.values()];
-        const code = pre.map(m => m.output[0].data.code).concat(mods.map((m, id) => {
+        const code = pre.map(m => m.output[0].data.code).concat(mods.map(m => {
+            const id = options.createModuleId(m.path);
             const { code } = m.output[0].data;
-            const deps = [...m.dependencies.values()].map(d => ids.get(d.absolutePath));
+            const deps = [...m.dependencies.values()].map(d => options.createModuleId(d.absolutePath));
             return code.slice(0, -2) + "," + id + "," + JSON.stringify(deps) + ");";
         })).join("\n");
         return { code, map: JSON.stringify(mods.map(m => m.output[0].data)) };
@@ -166,6 +167,78 @@ test("RN serializes the same cached Worker graph twice without modifying outputs
 
 const skipEmpty = { skipSandboxForEmptyGlobals: true };
 const sandboxWrapper = "function(global,globalThis,self,window)";
+
+test("RN looks up sparse numeric IDs without coercion and keeps exact first-party grants", async t => {
+    const p = project(t);
+    const ids = [2 ** 52 + 7, 7, Number.MAX_SAFE_INTEGER, -1, 0, 2 ** 48 + 7];
+    const modules = [
+        p.add("node_modules/lib/pure.js", "e.load=r;e.read=r(d[0])", ["src/shim.js"]),
+        p.add("node_modules/lib/other.js", "e.g=z;e.load=r", ["node_modules/dep/x.js"]),
+        p.add("node_modules/dep/x.js", "m.exports=19"),
+        p.add("src/shim.js", "m.exports=20"),
+        p.add("src/private.js", "m.exports=21"),
+        p.add("node_modules/unrelated/x.js", "m.exports=22"),
+    ];
+    const byPath = new Map(modules.map((m, i) => [m.path, ids[i]]));
+    p.options.createModuleId = file => byPath.get(file);
+    p.write("policy-over", { lib: { metroRequire: { allow: ["./src/shim.js"] } } });
+    const ctx = execute(await p.build(skipEmpty));
+    const { load, read } = ctx.__r(ids[0]);
+    assert.equal(read, 20);
+    assert.equal(load(ids[1]).load, load);
+    assert.equal(load(ids[2]), 19);
+    assert.equal(load(ids[1]).g.hidden, undefined);
+    for (const id of [ids[4], ids[5], "7", String(ids[0]), "-1", null, {}, 1.5]) {
+        assert.throws(() => load(id), { code: "WARDEN_METRO_REQUIRE_DENIED" });
+    }
+    assert.throws(() => ctx.__d(() => {}, "7", []), /Unknown Metro module/);
+});
+
+test("RN preserves extra Metro arguments and the calling package for sandbox-disabled factories", async t => {
+    const p = project(t);
+    p.add("node_modules/a/x.js", "e.load=r;e.g=z;e.tail=arguments[7]");
+    p.add("node_modules/b/x.js", "e.g=z;e.load=r;e.tail=arguments[7]");
+    p.write("policy-over", { a: { enable: false } });
+    const ctx = vm.createContext({ hidden: 5 });
+    const { code } = await p.build(skipEmpty);
+    vm.runInContext(`
+        const modules = [];
+        function __d(fn, id, deps, extra) { modules[id] = {fn, deps, extra} }
+        function __r(id) {
+            const {fn, deps, extra} = modules[id];
+            const m = {exports:{}};
+            fn(globalThis,__r,__r,__r,m,m.exports,deps,extra);
+            return m.exports;
+        }
+    ` + code.replaceAll(",[]);", ",[],42);"), ctx);
+    const a = ctx.__r(0);
+    const b = ctx.__r(1);
+    assert.equal(a.g.hidden, 5);
+    assert.equal(b.g.hidden, undefined);
+    assert.equal(a.tail, 42);
+    assert.equal(b.tail, 42);
+    assert.throws(() => a.load(1), { code: "WARDEN_METRO_REQUIRE_DENIED" });
+    assert.throws(() => b.load(0), { code: "WARDEN_METRO_REQUIRE_DENIED" });
+});
+
+test("RN caches only successful package grants and always rereads Metro exports", async t => {
+    const p = project(t);
+    p.add("node_modules/a/x.js", "e.load=r;e.all=a", ["node_modules/dep/x.js"]);
+    p.add("node_modules/b/x.js", "e.load=r");
+    p.add("node_modules/dep/x.js", "m.exports={replace:()=>{m.exports=42}}");
+    const ctx = execute(await p.build(skipEmpty));
+    const { load, all } = ctx.__r(0);
+    const other = ctx.__r(1).load;
+    const denied = { code: "WARDEN_METRO_REQUIRE_DENIED" };
+    for (const id of [undefined, null, NaN, 1, 1]) assert.throws(() => load(id), denied);
+    load(2).replace();
+    assert.equal(load(2), 42);
+    assert.equal(all(2), 42);
+    assert.throws(() => load("2"), denied);
+    assert.throws(() => other(2), denied);
+    assert.throws(() => other(2), denied);
+    assert.equal(load(2), 42);
+});
 
 test("RN skips empty factories only on opt-in release builds and preserves original Metro output", async t => {
     const p = project(t);
