@@ -1,6 +1,6 @@
 {
   "name": "@rabby-wallet/warden-for-js",
-  "version": "4.0.3",
+  "version": "4.1.0",
   "description": "",
   "main": "dist/index.js",
   "scripts": {
